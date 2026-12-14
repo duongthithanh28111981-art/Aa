@@ -42,7 +42,7 @@ public class VpnAimService extends VpnService {
             Builder builder = new Builder();
             builder.setSession("DucThangVPN");
             builder.addAddress("10.0.0.2", 32);
-            builder.addRoute("0.0.0.0", 0);
+            builder.addRoute("10.0.0.0", 24);
             builder.addDnsServer("8.8.8.8");
             vpnInterface = builder.establish();
             running = true;
@@ -91,4 +91,4 @@ public class VpnAimService extends VpnService {
     public IBinder onBind(Intent intent) {
         return super.onBind(intent);
     }
-}
+        }
