@@ -49,11 +49,20 @@ static pid_t g_gamePid = -1;
 static uintptr_t g_libil2cppBase = 0;
 static pthread_t g_thread;
 static volatile bool g_running = false;
+static bool g_threadStarted = false;
 static unsigned int g_seed = 0;
+static uint64_t g_lastScanTime = 0;
+static uint64_t g_lastCheckTime = 0;
 
 unsigned int fastRand() {
     g_seed = g_seed * 1103515245 + 12345;
     return (unsigned int)(g_seed / 65536) % 32768;
+}
+
+uint64_t nowMs() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL;
 }
 
 bool DetectFrida() {
@@ -84,6 +93,7 @@ int FindGamePid(const char* pkg) {
     DIR* dir = opendir("/proc");
     if (!dir) return -1;
     struct dirent* entry;
+    int found = -1;
     while ((entry = readdir(dir)) != NULL) {
         if (entry->d_type != DT_DIR) continue;
         int pid = atoi(entry->d_name);
@@ -96,12 +106,12 @@ int FindGamePid(const char* pkg) {
         ssize_t n = read(fd, buf, sizeof(buf) - 1);
         close(fd);
         if (n > 0 && strstr(buf, pkg) != NULL) {
-            closedir(dir);
-            return pid;
+            found = pid;
+            break;
         }
     }
     closedir(dir);
-    return -1;
+    return found;
 }
 
 uintptr_t FindLibBase(pid_t pid, const char* libName) {
@@ -170,9 +180,11 @@ void SmoothAngle(Vec3& cur, Vec3 target, float smooth) {
 
 void* AimLoop(void* arg) {
     while (g_running) {
-        usleep(8000);
+        usleep(10000);
 
-        if (g_antiBan) {
+        uint64_t now = nowMs();
+        if (g_antiBan && (now - g_lastCheckTime > 5000)) {
+            g_lastCheckTime = now;
             if (DetectFrida() || DetectDebugger()) {
                 g_aimBot = false;
                 g_aimNeck = false;
@@ -182,6 +194,8 @@ void* AimLoop(void* arg) {
         if (!g_aimBot && !g_aimNeck) continue;
 
         if (g_gamePid <= 0) {
+            if (now - g_lastScanTime < 3000) continue;
+            g_lastScanTime = now;
             g_gamePid = FindGamePid("com.garena.ffvn");
             if (g_gamePid > 0) {
                 g_libil2cppBase = FindLibBase(g_gamePid, "libil2cpp.so");
@@ -189,6 +203,13 @@ void* AimLoop(void* arg) {
             }
             continue;
         }
+
+        if (kill(g_gamePid, 0) != 0) {
+            g_gamePid = -1;
+            g_libil2cppBase = 0;
+            continue;
+        }
+
         if (!g_libil2cppBase) {
             g_libil2cppBase = FindLibBase(g_gamePid, "libil2cpp.so");
             if (!g_libil2cppBase) continue;
@@ -208,7 +229,9 @@ void* AimLoop(void* arg) {
         if (!dict) continue;
 
         int count = ReadMem<int>(dict + 0x28);
+        if (count <= 0 || count > 200) continue;
         uintptr_t list = ReadMem<uintptr_t>(dict + 0x20);
+        if (!list) continue;
 
         Vec3 bestTarget = {0, 0, 0};
         float bestDist = g_fov;
@@ -253,6 +276,15 @@ void* AimLoop(void* arg) {
     return nullptr;
 }
 
+void ensureThread() {
+    if (!g_threadStarted) {
+        g_running = true;
+        if (pthread_create(&g_thread, nullptr, AimLoop, nullptr) == 0) {
+            g_threadStarted = true;
+        }
+    }
+}
+
 extern "C" {
 
 JNIEXPORT void JNICALL
@@ -260,29 +292,22 @@ Java_com_ducthang_vpnaim_VpnAimService_nativeInitAim(JNIEnv* env, jclass clazz) 
     g_gamePid = -1;
     g_libil2cppBase = 0;
     g_seed = (unsigned int)time(NULL);
-    if (!g_running) {
-        g_running = true;
-        pthread_create(&g_thread, nullptr, AimLoop, nullptr);
-    }
+    g_lastScanTime = 0;
+    g_lastCheckTime = 0;
+    ensureThread();
     LOGI("Native Init");
 }
 
 JNIEXPORT void JNICALL
 Java_com_ducthang_vpnaim_VpnAimService_nativeSetAimBot(JNIEnv* env, jclass clazz, jboolean enable) {
     g_aimBot = enable;
-    if (g_aimBot && !g_running) {
-        g_running = true;
-        pthread_create(&g_thread, nullptr, AimLoop, nullptr);
-    }
+    if (g_aimBot) ensureThread();
 }
 
 JNIEXPORT void JNICALL
 Java_com_ducthang_vpnaim_VpnAimService_nativeSetAimNeck(JNIEnv* env, jclass clazz, jboolean enable) {
     g_aimNeck = enable;
-    if (g_aimNeck && !g_running) {
-        g_running = true;
-        pthread_create(&g_thread, nullptr, AimLoop, nullptr);
-    }
+    if (g_aimNeck) ensureThread();
 }
 
 JNIEXPORT void JNICALL
@@ -306,10 +331,6 @@ Java_com_ducthang_vpnaim_VpnAimService_nativeStopAll(JNIEnv* env, jclass clazz) 
     g_aimNeck = false;
     g_lightAim = false;
     g_running = false;
-    if (g_thread) {
-        pthread_join(g_thread, nullptr);
-        g_thread = 0;
-    }
 }
 
 }
